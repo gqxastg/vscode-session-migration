@@ -20,6 +20,7 @@
 - [迁移原理](#迁移原理)
 - [安全机制与备份回滚](#安全机制与备份回滚)
 - [自动校验内容](#自动校验内容)
+- [兼容性预检与升级适配](#兼容性预检与升级适配)
 - [验证记录](#验证记录)
 - [目录结构](#目录结构)
 - [限制与注意事项](#限制与注意事项)
@@ -35,7 +36,11 @@
   - 执行前检查 VS Code / `copilot-runtime` 是否仍在运行，运行中拒绝执行；
   - 修改前逐文件完整备份（含 `-wal`/`-shm`/`-journal`），并生成 `manifest.json`；
   - 所有数据库修改在事务内完成，结束后自动校验，失败给出明确提示；
-  - 不改动旧工作区的存档、其他会话、无关文件，也不改 `file_edits` 中被编辑文件的历史快照内容。
+  - 不改动旧工作区的存档、其他会话、无关文件，也不改 `file_edits` 中被编辑文件的历史快照内容；
+  - 备份清单记录当前格式基线与所有修改后哈希，`--restore` 恢复前会核对文件是否在迁移后又被修改过。
+- **格式兼容性预检（`--doctor`）**：只读比对 VS Code 版本与存储格式指纹、用真实数据重算哈希/投影做自检、扫描可能未覆盖的路径残留位置。VS Code 升级后先跑一次即可判断工具是否仍适配。
+- **自动处理派生哈希**：`sessions_v2.payload_hash`、`metadata.sessionStorageCatalogHash`、
+  `catalog_sync_snapshot.acknowledged_hash`、`workingDirectoryScopeIds` 等全部按 VS Code 的算法重算。
 - **自动处理派生哈希**：`sessions_v2.payload_hash`、`metadata.sessionStorageCatalogHash`、
   `catalog_sync_snapshot.acknowledged_hash`、`workingDirectoryScopeIds` 等全部按 VS Code 的算法重算。
 - **覆盖完整会话数据**：包括 Agent Host 会话目录、会话内容库、Copilot SDK 事件流（含**用户输入**）、
@@ -64,6 +69,11 @@
 
 ```powershell
 cd C:\Users\<用户名>\Documents\vscode-session-migration
+
+# 0) 只读：格式兼容性预检（可选；VS Code 升级后建议先跑）
+python migrate_vscode_session.py --doctor `
+  --from "C:\Users\<用户名>\.vscode\extensions\old.name-1.0.0" `
+  --to   "C:\Users\<用户名>\.vscode\extensions\new.name-1.0.0"
 
 # 1) 只读：查看旧工作区下有哪些会话
 python migrate_vscode_session.py --list-sessions `
@@ -106,15 +116,16 @@ python migrate_vscode_session.py [选项]
 
 | 选项 | 说明 |
 |---|---|
-| `--from OLD_FOLDER` | 旧工作区文件夹（本地路径或 `file:///` URI）。除 `--restore` 外必填 |
-| `--to NEW_FOLDER` | 新工作区文件夹（本地路径或 `file:///` URI）。除 `--restore` 外必填 |
-| `--session ID` | 要迁移的会话 ID：VS Code 会话 UUID 或 Copilot SDK 会话 UUID，可重复指定 |
+| `--from OLD_FOLDER` | 旧工作区文件夹（本地路径或 `file:///` URI）。除 `--restore` 外必填；`--doctor` 中可选（提供时才做残留扫描） |
+| `--to NEW_FOLDER` | 新工作区文件夹（本地路径或 `file:///` URI）。除 `--restore` 外必填；`--doctor` 中可选（提供时检查目标工作区） |
+| `--session ID` | 要迁移的会话 ID：VS Code 会话 UUID 或 Copilot SDK 会话 UUID，可重复指定（`--doctor` 中用于限定自检范围） |
 | `--all-sessions` | 自动发现并迁移旧工作区下的全部会话 |
 | `--list-sessions` | 只列出旧工作区相关会话（只读） |
+| `--doctor` | 只读格式兼容性预检：版本/结构指纹 + 哈希自检 + 残留扫描；可单独运行，也可加 `--from [--to]` 启用残留扫描 |
 | `--apply` | 真正执行修改（默认只做预演，不写任何文件） |
 | `--verify` | 只读校验迁移结果（通过返回 0，有失败返回 1） |
-| `--restore BACKUP_DIR` | 从备份目录回滚（只需该参数，不需要 `--from`/`--to`） |
-| `--force` | 跳过“VS Code 是否仍在运行”的检查（危险，不推荐） |
+| `--restore BACKUP_DIR` | 从备份目录回滚（只需该参数，不需要 `--from`/`--to`；恢复前核对文件是否在迁移后又被改动） |
+| `--force` | 跳过“VS Code 是否仍在运行”的检查；`--restore` 时也跳过“文件已被再次修改”的防呆检查（危险，不推荐） |
 | `--verbose` | 打印更多细节（如逐个键的替换情况） |
 | `--code-user-dir DIR` | 覆盖 VS Code 用户数据目录，默认 `%APPDATA%\Code\User` |
 | `--agent-session-data-dir DIR` | 覆盖 `agentSessionData` 目录，默认 `<code-user-dir 的上一级>\agentSessionData` |
@@ -141,14 +152,18 @@ python migrate_vscode_session.py --from "<旧>" --to "<新>" --all-sessions --ap
 
 # 预演时查看每个键的替换明细
 python migrate_vscode_session.py --from "<旧>" --to "<新>" --session <ID> --verbose
+
+# VS Code 升级后做兼容性预检（只读；不带 --from 时只做指纹与哈希自检）
+python migrate_vscode_session.py --doctor --from "<旧>" --to "<新>"
+python migrate_vscode_session.py --doctor --session <ID>
 ```
 
 ### 退出码
 
 | 退出码 | 含义 |
 |---|---|
-| `0` | 成功（列出会话 / 预演完成 / 执行并校验通过 / 校验通过 / 回滚完成） |
-| `1` | 被拒绝执行（如检测到 VS Code 仍在运行）、无法解析 `--session` 指定的会话 ID、替换后 JSON 校验失败、校验未通过或回滚失败 |
+| `0` | 成功（列出会话 / 预演完成 / 执行并校验通过 / 校验通过 / `--doctor` 全部通过或仅有提示 / 回滚完成） |
+| `1` | 被拒绝执行（如检测到 VS Code 仍在运行）、无法解析 `--session` 指定的会话 ID、替换后 JSON 校验失败、校验未通过、`--doctor` 存在需复核/失败项、`--restore` 因文件已被再次修改而拒绝，或回滚失败 |
 | `2` | 未指定会话（未给 `--session` 且未加 `--all-sessions`）、没有可迁移的会话，或命令行参数错误 |
 
 ---
@@ -355,21 +370,40 @@ flowchart LR
 执行前逐文件备份到 `<backup-root>\<YYYYMMDD-HHMMSS>_<会话ID前8位>\`（默认 `backups\` 在脚本目录下，已加入 `.gitignore`）：
 
 - 每个文件连同其 `-wal` / `-shm` / `-journal` 附属文件一起复制；
-- 生成 `manifest.json`，记录：
+- 生成 `manifest.json`（当前 `manifest_version = 2`），记录：
   - `source_workspace`、`target_workspace`、`sessions`；
+  - `environment`：工具版本、Python/平台、检测到的 VS Code 版本与 commit、当前 `FORMAT_PROFILE` 基线、
+    实际格式标记（各库 `user_version` / `schema_version`、`payload_version`、`projection_version`、`cachedSessions` key）
+    以及 Copilot 运行时版本；
   - 每个备份文件的 `original`（原路径）、`backup`（备份文件名）、`size`、`sha256`（修改前）、
-    `changes`（改动摘要）、`sha256_after`（修改后）。
+    `changes`（改动摘要）、`sha256_after`（修改后；所有被备份的主文件都会记录）。
 
 示例结构：
 
 ```json
 {
   "tool": "migrate_vscode_session.py",
-  "version": "1.0",
-  "created_at": "2026-12-20T10:06:52",
+  "manifest_version": 2,
+  "version": "1.1",
+  "created_at": "2026-12-20T12:05:18",
   "source_workspace": "C:\\Users\\...\\old.name-1.0.0",
   "target_workspace": "C:\\Users\\...\\new.name-1.0.0",
   "sessions": [{"session_id": "3dd84383-...", "sdk_session_id": "0a3cb716-...", "title": "..."}],
+  "environment": {
+    "python": "3.10.7",
+    "platform": "win32",
+    "vscode": {"version": "1.151.1", "commit": "...", "source": "...\\package.json"},
+    "format_profile": {"name": "VS Code 1.151.x / Agent Host (copilotcli)", "agent_host_db_user_version": 22, "...": "..."},
+    "format_markers": {
+      "agent_host_db_user_version": 22,
+      "session_db_user_versions": {"3dd84383-...": 20},
+      "session_store_schema_version": 11,
+      "payload_versions": [2],
+      "projection_versions": [2],
+      "cached_sessions_keys": ["localAgentHost.cachedSessions.v5"]
+    },
+    "copilot_versions": {"0a3cb716-...": "1.0.125-1.unstable..."}
+  },
   "files": [
     {
       "original": "C:\\Users\\...\\globalStorage\\agent-host.db",
@@ -395,9 +429,15 @@ flowchart LR
 python migrate_vscode_session.py --restore "<备份目录>"
 ```
 
+- **恢复前防呆**：逐个核对当前文件的 `sha256` 是否等于清单中的 `sha256_after`（迁移后状态）或 `sha256`（已是原始状态）。
+  如果两者都不匹配（例如迁移后继续对话、VS Code 升级后重写了数据库），说明文件已被再次修改，
+  默认**中止并列出这些文件**（不改动任何文件）；确认要用旧备份覆盖时才能加 `--force`。
+  旧版（v1.0，`manifest_version = 1`）清单中个别文件没有 `sha256_after`，脚本会给出提示后按兼容策略继续。
+- 输出清单中记录的备份时间、VS Code 版本；
 - 先删除将被还原的数据库的 `-wal` / `-shm` / `-journal`（避免回滚后旧 WAL 被重放）；
 - 按 `manifest.json` 把每个文件复制回原路径，并核对 `sha256` 与修改前一致；
 - 不删除备份目录本身，便于重复回滚或留档。
+- 注意：备份是**当时版本格式**的副本；如 VS Code 已升级并改变了存储格式，即使使用 `--force` 回滚也可能无法被新版正确读取。
 
 ---
 
@@ -431,6 +471,75 @@ python migrate_vscode_session.py --restore "<备份目录>"
 
 ---
 
+## 兼容性预检与升级适配
+
+VS Code / Agent Host 的存储格式会随版本演进（新增表、列、元数据键，或升级 `payload_version` / 哈希算法）。
+本工具把验证过的基线集中写在脚本顶部的 `FORMAT_PROFILE` 及相关表定义里，并提供只读的 `--doctor` 来尽早发现差异。
+
+### `--doctor` 检查内容
+
+```powershell
+python migrate_vscode_session.py --doctor --from "<旧>" --to "<新>"            # 检查全部会话并做残留扫描
+python migrate_vscode_session.py --doctor --session <ID>                       # 只检查指定会话
+python migrate_vscode_session.py --doctor                                      # 只做指纹与哈希自检（跳过残留扫描）
+```
+
+`--doctor` 纯只读，分 5 部分输出：
+
+| 部分 | 检查内容 |
+|---|---|
+| `[1/5] 环境与数据目录` | 检测 VS Code 版本（自动从安装目录/`code` 命令解析）是否在验证基线内；各数据目录/文件是否存在 |
+| `[2/5] 格式指纹` | `agent-host.db` / `session.db` 的 `PRAGMA user_version`、`session-store.db` 的 `schema_version`、`sessions_v2.payload_version`、`catalog_sync_snapshot.projection_version`、必需表/列是否齐全、`cachedSessions` key 是否仍为已知版本（发现 `.v6` 等新 key 会提示）；出现未登记的表会给出提示 |
+| `[3/5] 会话数据库结构` | 自检范围内每个会话的 `session.db` 的 `user_version`、必需表/列、`projection_version` |
+| `[4/5] 哈希与投影自检` | 用**现有数据重算并比对**：`payload` 规范 JSON、`payload_hash == sha256(payload)`、`sessionStorageCatalogHash` 的 storage/runtime 哈希、`session.db` 的目录回执与 `catalog_sync_snapshot.acknowledged_hash`、`cachedSessions` 的 `workingDirectoryScopeIds`（SHA-1）与 `workingDirectoryKeys`、`events.jsonl` 首条事件格式与 Copilot 版本 |
+| `[5/5] 残留扫描` | 仅当提供 `--from` 时执行：扫描会话相关存储（三个库的全部表列、`state.vscdb` 所有 key、`session-state` 目录文件）中旧目录名的出现位置，分为 **已覆盖 / 已忽略 / 未识别** 三类；出现“未识别”即代表新版可能新增了未适配的路径存放位置 |
+
+输出标签与退出码：
+
+- `[ OK ]` 通过；`[提示]` 信息（不影响退出码，如旧会话缺少 `chatStorageIdentity` 映射、部分会话没有 `events.jsonl`）；
+- `[复核]` 与验证基线不一致、需要确认（如版本号变化、发现新版缓存 key、残留扫描出现未识别位置）；
+- `[失败]` 预期结构/哈希不成立（如缺少必需表列、`payload_hash` 不匹配）；
+- 退出码：`0` 仅当没有 `[复核]` 和 `[失败]`；否则为 `1`。
+
+### 兼容性基线（工具 v1.1 验证）
+
+| 项目 | 基线值 |
+|---|---|
+| VS Code 版本（实测） | 1.151.1（`FORMAT_PROFILE["validated_vscode"] = "1.151."`） |
+| Copilot 运行时 | Agent Host bundled `copilotcli`（实测 `1.0.125-1.unstable...`） |
+| `globalStorage\agent-host.db` `PRAGMA user_version` | `22` |
+| `agentSessionData\<sid>\session.db` `PRAGMA user_version` | `20` |
+| `~/.copilot/session-store.db` `schema_version` | `11` |
+| `sessions_v2.payload_version` | `2` |
+| `catalog_sync_snapshot.projection_version` | `2` |
+| 全局会话缓存 key | `localAgentHost.cachedSessions.v5` |
+| 工作区索引/缓存 key | `chat.ChatSessionStore.index`、`agentSessions.model.cache` |
+| 哈希算法 | `payload_hash = sha256(规范 JSON)`；`sessionStorageCatalogHash = [runtimeHash, storageHash]`；`workingDirectoryScopeIds = sha1(JSON.stringify(排序去重的小写比较键))` |
+
+> 以上数值由 `--doctor` 自动比对。它记录的是“已验证基线”，版本号变化时 `--doctor` 会要求复核。
+
+### VS Code 升级后跟进清单
+
+1. **先跑预检（只读）**：`python migrate_vscode_session.py --doctor --from "<旧>" --to "<新>"`。
+   查看 `[复核]` / `[失败]` 项；如果只想检查某个会话，可加 `--session <ID>`。
+2. **对照差异定位新版实现**：
+   - 若报告 schema / 版本号变化，查看 VS Code 安装目录 `resources/app/out/vs/platform/agentHost/node/agentHostMain.js`
+     中相关实现（搜索 `catalog_sync_snapshot`、`sessionStorageCatalogHash`、`workingDirectoryScopeIds`、`sessions_v2`、`payload_hash`、
+     `localAgentHost.cachedSessions`），确认是否有新增字段、哈希算法或 key 变化。
+   - `--doctor` 的 `[提示] 出现未登记的表` 与残留扫描的 `[未识别]` 位置，逐一判断是否是新的**路径绑定**位置
+     （区分“对话内容 / UI 状态”与“需要替换的绑定路径”）。
+3. **更新工具**：
+   - 更新脚本顶部的 `FORMAT_PROFILE`、`*_REQUIRED_SCHEMA`、`*_KNOWN_TABLES`（以及必要的 `patch_*` / `verify_migration`）；
+   - 新增的已确认“内容 / UI 状态”位置加入残留扫描的已忽略分类，新绑定位置加入 `patch_*` 与 `verify_migration`；
+   - 同步更新本 README 的兼容性基线表与验证记录。
+4. **沙箱验证**：复制数据（`--code-user-dir`、`--copilot-home`、`--backup-root` 指向沙箱）依次执行
+   `--doctor` → `--apply --force` → `--verify` → `--doctor`（迁移后应无残留旧路径、无未识别项）→ `--restore`（含防呆测试）。
+5. **真实实例验证**：以独立 `--user-data-dir` 与 `COPILOT_HOME` 启动真实 VS Code 打开新工作区，查看
+   `agenthost.log` 是否按新路径成功 `resume`（`SDK resumeSession settled: ... outcome=success` / `Restored session ... with N turns`）。
+6. **保留旧基线信息**：升级工具时可在 `FORMAT_PROFILE` 旁保留旧版本基线（或记录在本 README 的变更记录中），便于支持旧数据回滚。
+
+---
+
 ## 验证记录
 
 开发时在**隔离的副本沙箱**中完成了完整验证（通过 `--code-user-dir`、`--copilot-home`、`--backup-root` 指向沙箱，真实用户数据保持不变）：
@@ -447,6 +556,12 @@ python migrate_vscode_session.py --restore "<备份目录>"
      `Restored session … with 4 turns`；
    - 不再出现迁移前“工作目录不存在，回退到磁盘历史”的警告。
 6. **实际使用**：迁移真实会话并在新工作区继续多轮对话，未发现问题。
+7. **v1.1 `--doctor` 验证**：
+   - 真实环境（全部 24 个会话）：通过 27 项、需复核 0、失败 0；
+   - 从 v1.0 备份重建的迁移前沙箱：准确列出 16 处已覆盖位置（`agent-host.db`、`session.db`、`events.jsonl`、`session-store.db`、`cachedSessions`、目标/空窗口缓存等）与 9 处已忽略位置，未识别 0 处；迁移后沙箱：已覆盖 0、未识别 0；
+   - 人为制造变化（`user_version=999`、新增带旧路径的 metadata 键与表、新增 `cachedSessions.v6` key）后，`--doctor` 正确报出 `[复核]` / `[提示]` / `[未识别]` 并以退出码 1 结束。
+8. **v1.1 备份 manifest 与恢复防呆验证**：新 manifest 为 `manifest_version: 2`，包含环境/格式基线，所有主备份文件均有 `sha256_after`；
+   迁移后立即 `--restore` 成功（14/14）；人为修改 `events.jsonl` 后 `--restore` 默认拒绝（退出码 1、不改动任何文件），加 `--force` 后恢复成功。
 
 ---
 
@@ -477,6 +592,8 @@ vscode-session-migration/
 - **内存占用**：`events.jsonl` 采用整文件读入后替换（通常几 MB 到几十 MB，无压力）。若极端大文件，请注意可用内存。
 - **备份不自动清理**：`backups/` 已被 `.gitignore` 忽略；确认迁移稳定后可自行归档或删除。
 - **不产生第二份会话**：会话本体是用户级共享数据（按 UUID 存放，只有一份），迁移是原地改绑到新工作区；目标工作区只是登记了从旧工作区复制并改写的轻量索引/缓存条目。修改前的文件副本保存在 `backups/`。
+- **`--doctor` 的检查范围**：默认检查 `agent-host.db` 中 `sessions_v2` 的全部会话；未注册到其中的旧版 `session.db`（如 `user_version` 15/18 的旧结构）不在默认范围内，若用 `--session` 指定这类旧结构会被标记为结构不符。`[提示]` 项不影响退出码。
+- **`--restore` 的防呆**：备份/迁移之后如果又使用过该会话（继续对话）或升级过 VS Code，相关文件哈希会变化，`--restore` 默认拒绝覆盖并列出文件；确认要旧备份覆盖时才加 `--force`。旧版清单（v1.0）缺失的个别“修改后哈希”按兼容策略提示后继续。
 
 ---
 
@@ -511,8 +628,22 @@ vscode-session-migration/
 **Q: 迁移后首次打开会话时 Agent Host 日志里出现新的 hash / revision 变化正常吗？**
 正常。那是 VS Code 自己根据当前状态重新投影并确认会话，属于运行期行为。
 
+**Q: VS Code 升级后，怎么知道这个工具还能不能用？**
+先运行只读的 `--doctor`（建议带 `--from "<旧>" --to "<新>"`）。它会自动检测 VS Code 版本、比对格式基线（`user_version` / `schema_version` / `payload_version` / `projection_version` / 缓存 key）、用现有数据重算哈希自检，并扫描旧路径是否出现在未识别的存储位置。若输出 `[复核]` / `[失败]` 或退出码非 0，请按[兼容性预检与升级适配](#兼容性预检与升级适配)中的升级清单处理。
+
+**Q: `--restore` 提示“文件在备份/迁移之后又发生了变化”并拒绝执行？**
+说明备份/迁移后文件又被修改过（常见于迁移后继续对话、打开过 VS Code，或 VS Code 升级重写了数据库）。脚本默认不会覆盖这些新变化：如仍需回滚，请先确认影响，再使用 `--restore "<备份目录>" --force`。注意旧格式备份不一定能被新版 VS Code 正确读取。
+
+**Q: `--doctor` 的残留扫描里“[其他会话]”“已忽略”是什么意思？**
+“[其他会话]”指旧目录名出现在本次自检范围之外的 Copilot CLI 会话文本里（如其他对话提到该路径），不属于本会话的路径绑定；“已忽略”指按设计不修改的位置（UI 状态、旧工作区存档、`file_edits` 的 `before/after` 内容快照、对话正文等）。只有 **[未识别]** 表示可能存在工具未适配的新路径绑定位置，需要人工复核。
+
 ---
 
 ## 变更记录
 
 - **v1.0**：首个版本。支持发现/预演/执行/校验/回滚 Agent Host（Copilot CLI）会话的跨工作区迁移。
+- **v1.1**：
+  - 新增 `--doctor` 只读格式兼容性预检（版本/结构指纹、哈希与投影自检、旧路径残留扫描与未识别位置报告）；
+  - 备份 manifest 升级为 `manifest_version: 2`，记录环境/格式基线并为所有主文件记录 `sha256_after`；
+  - `--restore` 增加恢复前防呆（文件在迁移后被再次修改时默认拒绝，可用 `--force` 覆盖），并输出备份时间/VS Code 版本；
+  - README 增加兼容性基线表与 VS Code 升级后跟进清单。

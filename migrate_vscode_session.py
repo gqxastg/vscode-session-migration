@@ -4,11 +4,12 @@
 
 把某个对话会话从旧工作区目录迁移到新工作区目录（工作区文件夹被重命名/移动之后）。
 默认只读预演（不修改任何文件）；加 --apply 才真正执行修改（先备份、后校验），
---verify 只读校验，--restore 按备份回滚。
+--verify 只读校验，--doctor 做格式兼容性预检，--restore 按备份回滚。
 
   python migrate_vscode_session.py --list-sessions --from OLD --to NEW
   python migrate_vscode_session.py --from OLD --to NEW --session <ID>
   python migrate_vscode_session.py --from OLD --to NEW --session <ID> --apply
+  python migrate_vscode_session.py --doctor [--from OLD --to NEW]
 
 涉及的数据位置、迁移原理、安全机制与注意事项详见 README.md。
 """
@@ -20,6 +21,7 @@ import base64
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import sqlite3
@@ -30,7 +32,8 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
-SCRIPT_VERSION = "1.0"
+SCRIPT_VERSION = "1.1"
+MANIFEST_VERSION = 2
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 PROVIDER_URI_PREFIX = "copilotcli:/"
@@ -38,6 +41,57 @@ CHAT_SESSION_PREFIX = "agent-host-copilotcli:/"
 CACHED_SESSIONS_KEY = "localAgentHost.cachedSessions.v5"
 CHAT_INDEX_KEY = "chat.ChatSessionStore.index"
 MODEL_CACHE_KEY = "agentSessions.model.cache"
+
+# 本工具版本验证过的 VS Code / 存储格式基线（--doctor 会逐项比对；VS Code 升级后如有差异会提示复核）
+FORMAT_PROFILE = {
+    "name": "VS Code 1.151.x / Agent Host (copilotcli)",
+    "validated_vscode": "1.151.",
+    "agent_host_db_user_version": 22,
+    "session_db_user_version": 20,
+    "session_store_schema_version": 11,
+    "payload_versions": (2,),
+    "projection_versions": (2,),
+}
+
+# 工具依赖的表与列（缺少即判定与预期不符；新增表/列只提示并由残留扫描判断是否含路径）
+AGENT_HOST_REQUIRED_SCHEMA = {
+    "sessions_v2": ("session_uri", "payload", "payload_hash", "session_generation", "source_revision",
+                    "payload_version"),
+    "chats_v2": ("chat_uri", "owner_session_uri", "provider_data"),
+    "session_state_values": ("session_uri", "key", "value"),
+    "session_folder_state": ("session_uri", "folder_key", "kind", "value"),
+    "metadata": ("key", "value"),
+}
+AGENT_HOST_KNOWN_TABLES = {
+    "sessions", "sessions_v2", "chats_v2", "session_chats", "session_chat_state", "session_chat_catalogs",
+    "session_state", "session_state_values", "session_folder_state", "chat_row_mirror", "metadata",
+    "scratch_folders", "pending_worktree_removals", "worktree_co_owners",
+}
+SESSION_DB_REQUIRED_SCHEMA = {
+    "turns": ("id",),
+    "assistant_response_parts": ("response_id", "turn_id", "parts"),
+    "file_edits": ("turn_id", "tool_call_id", "file_path", "before_content", "after_content"),
+    "session_metadata": ("key", "value", "turn_id"),
+    "catalog_sync_snapshot": ("singleton_id", "session_generation", "source_revision", "projection_version",
+                               "acknowledged_hash", "pending_hash"),
+}
+SESSION_DB_KNOWN_TABLES = {
+    "turns", "assistant_response_parts", "local_turns", "session_metadata", "chat_drafts",
+    "catalog_sync_snapshot", "file_edits", "reasoning_timing", "reviewed_files", "terminal_outputs",
+    "tool_result_resources", "turn_delegation", "turn_usage", "turn_workspace_transition",
+}
+SESSION_STORE_REQUIRED_SCHEMA = {
+    "schema_version": ("version",),
+    "sessions": ("id", "cwd"),
+    "turns": ("id", "session_id", "user_message", "assistant_response"),
+    "session_files": ("id", "session_id", "file_path"),
+    "search_index": ("content", "session_id"),
+}
+SESSION_STORE_KNOWN_TABLES = {
+    "schema_version", "sessions", "turns", "checkpoints", "session_files", "session_refs",
+    "search_index", "assistant_usage_events", "forge_skill_proposals", "forge_trajectory_events",
+    "dynamic_context_items", "sqlite_sequence",
+}
 
 try:  # 避免控制台代码页导致的输出问题
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -107,6 +161,20 @@ def scope_id_for_uris(uris) -> str:
     keys = sorted({comparison_key_of_uri(u) for u in uris if isinstance(u, str)})
     payload = json.dumps(keys, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def matches_old_folder_value(value: str, old_folder: str) -> bool:
+    """判断一个路径/URI 字符串是否指向旧工作区。"""
+    if not value:
+        return False
+    low = value.lower()
+    if win_norm(old_folder).lower() in low:
+        return True
+    if folder_to_uri(old_folder).lower() in low:
+        return True
+    if folder_to_uri(old_folder, lower_path=True).lower() in low:
+        return True
+    return False
 
 
 def fs_path_lower_drive(folder: str) -> str:
@@ -233,16 +301,7 @@ class PathMapper:
 
     def matches_old_folder(self, value: str) -> bool:
         """判断一个路径/URI 字符串是否指向旧工作区。"""
-        if not value:
-            return False
-        low = value.lower()
-        if self.old_folder.lower() in low:
-            return True
-        if folder_to_uri(self.old_folder).lower() in low:
-            return True
-        if folder_to_uri(self.old_folder, lower_path=True).lower() in low:
-            return True
-        return False
+        return matches_old_folder_value(value, self.old_folder)
 
 
 def replace_in_obj(obj, fn):
@@ -451,7 +510,7 @@ def resolve_vscode_session_from_sdk(env: Env, sdk_id: str) -> str | None:
     return None
 
 
-def discover_sessions(env: Env, mapper: PathMapper) -> dict[str, dict]:
+def discover_sessions(env: Env, old_folder: str) -> dict[str, dict]:
     """发现与旧工作区相关的会话。返回 {session_id: {session_id, sdk_session_id, sources, title}}。"""
     found: dict[str, dict] = {}
 
@@ -478,7 +537,7 @@ def discover_sessions(env: Env, mapper: PathMapper) -> dict[str, dict]:
                     candidates.extend(json.loads(raw_dirs) or [])
                 except Exception:
                     pass
-            if any(mapper.matches_old_folder(c) for c in candidates if c):
+            if any(matches_old_folder_value(c, old_folder) for c in candidates if c):
                 add(child.name, resolve_sdk_session_id(env, child.name), "agentSessionData",
                     meta.get("customTitle"))
 
@@ -494,7 +553,7 @@ def discover_sessions(env: Env, mapper: PathMapper) -> dict[str, dict]:
         candidates = [project.get("uri")] + list(wds)
         gh = (data.get("_meta") or {}).get("githubData") or {}
         candidates += list(gh.keys())
-        if any(mapper.matches_old_folder(c) for c in candidates if isinstance(c, str)):
+        if any(matches_old_folder_value(c, old_folder) for c in candidates if isinstance(c, str)):
             add(sid, resolve_sdk_session_id(env, sid), "agent-host.db", data.get("summary"))
 
     # 3) Copilot CLI session-store.db
@@ -507,7 +566,7 @@ def discover_sessions(env: Env, mapper: PathMapper) -> dict[str, dict]:
         finally:
             con.close()
         for sdk, cwd, summary in rows:
-            if cwd and mapper.matches_old_folder(cwd):
+            if cwd and matches_old_folder_value(cwd, old_folder):
                 vs = resolve_vscode_session_from_sdk(env, sdk)
                 if vs:
                     add(vs, sdk, "session-store.db", summary)
@@ -526,7 +585,7 @@ def discover_sessions(env: Env, mapper: PathMapper) -> dict[str, dict]:
                 text = yml.read_text(encoding="utf-8", errors="replace")
             except Exception:
                 continue
-            if mapper.matches_old_folder(text):
+            if matches_old_folder_value(text, old_folder):
                 vs = resolve_vscode_session_from_sdk(env, child.name)
                 if vs:
                     add(vs, child.name, "session-state", None)
@@ -685,7 +744,8 @@ def read_old_model_cache_entry(env: Env, old_folder: str, session_id: str) -> di
 # ---------------------------------------------------------------------------
 
 class BackupManager:
-    def __init__(self, root: Path, old_folder: str, new_folder: str, sessions: list[dict]):
+    def __init__(self, root: Path, old_folder: str, new_folder: str, sessions: list[dict],
+                 environment: dict | None = None):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         suffix = "_".join(s["session_id"][:8] for s in sessions) or "session"
         self.dir = root / f"{stamp}_{suffix}"
@@ -698,12 +758,14 @@ class BackupManager:
             "source_workspace": old_folder,
             "target_workspace": new_folder,
             "sessions": sessions,
+            "environment": environment or {},
         }
         self._flush()
 
     def _flush(self):
         manifest = {
             "tool": "migrate_vscode_session.py",
+            "manifest_version": MANIFEST_VERSION,
             "version": SCRIPT_VERSION,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             **self.meta,
@@ -736,33 +798,78 @@ class BackupManager:
         self._flush()
 
     def mark_after(self, changes: list[dict]):
-        """把每处修改后的 sha256/说明补充进 manifest（按原始文件路径聚合）。"""
-        by_path: dict[str, dict] = {}
-        for rec in self.records:
-            by_path.setdefault(rec["original"].lower(), rec)
+        """为所有备份文件补充修改后的 sha256（能读到即计算），并记录改动摘要。"""
+        summary_by_path: dict[str, list[str]] = {}
         for ch in changes:
-            rec = by_path.get(str(ch["path"]).lower())
-            if rec is None:
-                continue
-            rec.setdefault("changes", []).append(ch.get("summary", ""))
+            summary_by_path.setdefault(str(ch["path"]).lower(), []).append(ch.get("summary", ""))
+        for rec in self.records:
+            summaries = summary_by_path.get(rec["original"].lower())
+            if summaries:
+                rec.setdefault("changes", []).extend(summaries)
             try:
-                rec["sha256_after"] = sha256_file(Path(rec["original"]))
+                p = Path(rec["original"])
+                if p.exists():
+                    rec["sha256_after"] = sha256_file(p)
             except Exception:
                 pass
         self._flush()
 
 
-def restore_backup(backup_dir: Path, force: bool):
+def restore_backup(backup_dir: Path, force: bool) -> int:
     manifest_path = backup_dir / "manifest.json"
     if not manifest_path.exists():
-        raise SystemExit(f"找不到备份清单：{manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        print(f"[错误] 找不到备份清单：{manifest_path}", file=sys.stderr)
+        return 1
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[错误] 无法解析备份清单：{describe_error(exc)}", file=sys.stderr)
+        return 1
     ensure_vscode_closed(force)
     records = manifest.get("files") or []
     print(f"从备份还原：{backup_dir}")
+    if manifest.get("created_at"):
+        print(f"  备份时间：{manifest.get('created_at')}；清单版本：{manifest.get('manifest_version', 1)}")
+    env_info = manifest.get("environment") or {}
+    vsc = env_info.get("vscode") if isinstance(env_info, dict) else None
+    if isinstance(vsc, dict) and vsc.get("version"):
+        print(f"  备份时的 VS Code 版本：{vsc['version']}")
     print(f"  共 {len(records)} 个文件")
+
+    # 恢复前防呆：当前文件应仍是“迁移后状态”（或已是原始状态），否则可能已被 VS Code 重写/继续使用
+    sidecar_re = re.compile(r"-(wal|shm|journal)$", re.I)
+    manifest_version = int(manifest.get("manifest_version") or 1)
+    unsafe: list[tuple[Path, str, str | None, str | None]] = []
+    legacy_unknown: list[Path] = []
+    for rec in records:
+        original = Path(rec["original"])
+        if sidecar_re.search(rec["original"]) or not original.exists():
+            continue
+        current = sha256_file(original)
+        before = rec.get("sha256")
+        after = rec.get("sha256_after")
+        if current == before or (after and current == after):
+            continue
+        if after is None and manifest_version < MANIFEST_VERSION:
+            legacy_unknown.append(original)
+        else:
+            unsafe.append((original, current, before, after))
+    if legacy_unknown:
+        print("  [提示] 以下文件在旧版清单里没有“修改后哈希”，无法确认当前是否又被改动（按兼容策略继续）：")
+        for p in legacy_unknown:
+            print(f"    - {p}")
+    if unsafe:
+        print("  [拒绝] 以下文件在备份/迁移之后又发生了变化（例如 VS Code 已重新写入、继续对话或升级）：")
+        for p, cur, before, after in unsafe:
+            print(f"    - {p}")
+            print(f"        当前 sha256={cur[:16]}…  备份前={str(before)[:16]}…  迁移后={str(after)[:16] if after else '未记录'}")
+        if not force:
+            print("  --restore 已中止（未修改任何文件）。如确认要用旧备份覆盖这些变化，请加 --force。")
+            return 1
+        print("  [警告] 因 --force，继续恢复；上述文件将被旧备份覆盖。")
+
     # 先删除所有将被还原的数据库的 -wal/-shm/-journal（避免回滚后旧 WAL 被重放）
-    main_paths = [Path(r["original"]) for r in records if not re.search(r"-(wal|shm|journal)$", r["original"])]
+    main_paths = [Path(r["original"]) for r in records if not sidecar_re.search(r["original"])]
     for mp in main_paths:
         for suffix in ("-wal", "-shm", "-journal"):
             f = Path(str(mp) + suffix)
@@ -781,9 +888,11 @@ def restore_backup(backup_dir: Path, force: bool):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         if sha256_file(dst) != rec.get("sha256"):
-            raise SystemExit(f"还原校验失败（sha256 不一致）：{dst}")
+            print(f"[错误] 还原校验失败（sha256 不一致）：{dst}", file=sys.stderr)
+            return 1
         restored += 1
     print(f"还原完成：{restored}/{len(records)} 个文件已恢复。")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1302,10 +1411,11 @@ def patch_workspace_state_db(env: Env, mapper: PathMapper, session_id: str, old_
 
 
 def patch_empty_window_caches(env: Env, mapper: PathMapper, session_id: str, apply: bool,
-                              backup: BackupManager | None, reporter: Reporter):
+                              backup: BackupManager | None, reporter: Reporter) -> list[Path]:
     """无 workspace.json 的 workspaceStorage（空窗口）中的 agentSessions.model.cache 缓存。"""
+    touched: list[Path] = []
     if not env.workspace_storage.is_dir():
-        return
+        return touched
     key = CHAT_SESSION_PREFIX + session_id
     for child in sorted(env.workspace_storage.iterdir()):
         if not child.is_dir() or (child / "workspace.json").exists():
@@ -1319,6 +1429,7 @@ def patch_empty_window_caches(env: Env, mapper: PathMapper, session_id: str, app
             if not raw or key not in raw or mapper.count(raw) == 0:
                 continue
             reporter.note(f"[{'修改' if apply else '将修改'}] {db}  (空窗口缓存)")
+            touched.append(db)
             cache = json.loads(raw)
             changed = 0
             for i, e in enumerate(cache):
@@ -1337,6 +1448,7 @@ def patch_empty_window_caches(env: Env, mapper: PathMapper, session_id: str, app
                 con.close()
             except Exception:
                 pass
+    return touched
 
 
 # ---------------------------------------------------------------------------
@@ -1345,7 +1457,9 @@ def patch_empty_window_caches(env: Env, mapper: PathMapper, session_id: str, app
 
 def perform_migration(env: Env, mapper: PathMapper, sessions: list[dict], apply: bool,
                       reporter: Reporter) -> tuple[BackupManager | None, list[dict]]:
-    backup = BackupManager(env.backup_root, mapper.old_folder, mapper.new_folder, sessions) if apply else None
+    environment = collect_migration_environment(env, mapper, sessions) if apply else {}
+    backup = BackupManager(env.backup_root, mapper.old_folder, mapper.new_folder, sessions,
+                           environment) if apply else None
     changes: list[dict] = []
 
     def record(path: Path, summary: str):
@@ -1365,8 +1479,8 @@ def perform_migration(env: Env, mapper: PathMapper, sessions: list[dict], apply:
             if f is not None and f.exists() and apply:
                 backup.backup(f)
         # 工作区 state.vscdb 的备份在 patch_workspace_state_db 前处理
+        ts = find_workspace_storage_by_folder(env, mapper.new_folder)
         if apply:
-            ts = find_workspace_storage_by_folder(env, mapper.new_folder)
             if ts and (ts / "state.vscdb").exists():
                 backup.backup(ts / "state.vscdb")
             if env.workspace_storage.is_dir():
@@ -1400,8 +1514,11 @@ def perform_migration(env: Env, mapper: PathMapper, sessions: list[dict], apply:
         record(env.global_state_db, "localAgentHost.cachedSessions.v5 路径替换")
         # 6) 目标工作区 state.vscdb 登记
         patch_workspace_state_db(env, mapper, sid, mapper.old_folder, apply, backup, reporter)
+        if ts and (ts / "state.vscdb").exists():
+            record(ts / "state.vscdb", "目标工作区索引/缓存登记")
         # 7) 空窗口缓存
-        patch_empty_window_caches(env, mapper, sid, apply, backup, reporter)
+        for dbp in patch_empty_window_caches(env, mapper, sid, apply, backup, reporter):
+            record(dbp, "空窗口 agentSessions.model.cache 路径替换")
 
     if apply and backup is not None:
         backup.mark_after(changes)
@@ -1708,11 +1825,1080 @@ def verify_migration(env: Env, mapper: PathMapper, sessions: list[dict]) -> Veri
 
 
 # ---------------------------------------------------------------------------
+# 兼容性预检（--doctor）与格式指纹
+# ---------------------------------------------------------------------------
+
+class DoctorReport:
+    def __init__(self, verbose: bool = False):
+        self.verbose = verbose
+        self.passed = 0
+        self.notes: list[str] = []
+        self.warnings: list[str] = []
+        self.failures: list[str] = []
+
+    def ok(self, label: str, detail: str = ""):
+        self.passed += 1
+        print("  [ OK ] " + label + (f"：{detail}" if detail else ""))
+
+    def note(self, label: str, detail: str = ""):
+        msg = label + (f"：{detail}" if detail else "")
+        self.notes.append(msg)
+        print("  [提示] " + msg)
+
+    def warn(self, label: str, detail: str = ""):
+        msg = label + (f"：{detail}" if detail else "")
+        self.warnings.append(msg)
+        print("  [复核] " + msg)
+
+    def fail(self, label: str, detail: str = ""):
+        msg = label + (f"：{detail}" if detail else "")
+        self.failures.append(msg)
+        print("  [失败] " + msg)
+
+
+def db_tables(con: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+
+
+def db_columns(con: sqlite3.Connection, table: str) -> list[str]:
+    return [r[1] for r in con.execute(f"PRAGMA table_info({quote_ident(table)})")]
+
+
+def schema_problems(con: sqlite3.Connection, required: dict, known_tables: set[str],
+                    ignore_prefix: str = "search_index_") -> tuple[list[str], list[str]]:
+    """返回 (缺少的表/列问题列表, 未登记的表列表)。"""
+    tables = set(db_tables(con))
+    problems: list[str] = []
+    for table, cols in required.items():
+        if table not in tables:
+            problems.append(f"缺表 {table}")
+            continue
+        have = set(db_columns(con, table))
+        missing = [c for c in cols if c not in have]
+        if missing:
+            problems.append(f"{table} 缺列 {','.join(missing)}")
+    extra = sorted(
+        t for t in tables
+        if t not in known_tables and t != "sqlite_sequence" and not t.startswith(ignore_prefix)
+    )
+    return problems, extra
+
+
+def detect_vscode_version() -> dict | None:
+    """尝试从 VS Code 安装目录（含新版带版本哈希的目录布局）读取版本号。"""
+    roots: list[Path] = []
+    which = shutil.which("code")
+    if which:
+        p = Path(which)
+        roots.extend([p.parent.parent, p.parent])
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        roots.append(Path(local) / "Programs" / "Microsoft VS Code")
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_name)
+        if base:
+            roots.append(Path(base) / "Microsoft VS Code")
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates = [root / "resources" / "app" / "package.json"]
+        try:
+            candidates.extend(sorted(root.glob("*/resources/app/package.json"),
+                                      key=lambda x: x.stat().st_mtime, reverse=True))
+        except Exception:
+            pass
+        for pkg in candidates:
+            if not pkg.exists():
+                continue
+            try:
+                data = json.loads(pkg.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            version = data.get("version")
+            if not version:
+                continue
+            commit = data.get("commit") or None
+            if not commit:
+                prod = pkg.parent / "product.json"
+                if prod.exists():
+                    try:
+                        commit = json.loads(prod.read_text(encoding="utf-8")).get("commit") or None
+                    except Exception:
+                        pass
+            return {"version": str(version), "commit": commit, "source": str(pkg)}
+    return None
+
+
+def read_events_start_meta(events_path: Path) -> dict | None:
+    """读取 events.jsonl 第一条非空事件；若为 session.start 则返回其 data 摘要。"""
+    try:
+        with open(events_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    return None
+                if not isinstance(ev, dict) or ev.get("type") != "session.start":
+                    return None
+                data = ev.get("data") or {}
+                return {"copilotVersion": data.get("copilotVersion"), "startTime": data.get("startTime")}
+    except Exception:
+        return None
+    return None
+
+
+def collect_chat_storage_uris(obj) -> list[str]:
+    """从 payload 对象中收集 ahp-chat:// 存储 URI。"""
+    out: list[str] = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if isinstance(k, str) and k.startswith("ahp-chat://"):
+                    out.append(k)
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+        elif isinstance(x, str) and x.startswith("ahp-chat://"):
+            out.append(x)
+
+    walk(obj)
+    return out
+
+
+def resolve_doctor_scope(env: Env, session_args: list[str]) -> tuple[list[str], bool]:
+    """返回 (--doctor 自检的会话 ID 列表, 是否为 --session 显式指定)。"""
+    if session_args:
+        ids: list[str] = []
+        for raw in session_args:
+            val = raw.strip()
+            if not UUID_RE.match(val):
+                raise SystemExit(f"无法解析 --session {raw}（既不是已知的 VS Code 会话 ID，也不是已知的 SDK 会话 ID）")
+            low = val.lower()
+            if (env.agent_session_data_dir / low / "session.db").exists() or \
+                    any(r["session_uri"] == PROVIDER_URI_PREFIX + low for r in read_agent_host_sessions_v2(env)):
+                ids.append(low)
+                continue
+            vs = resolve_vscode_session_from_sdk(env, low)
+            if vs:
+                ids.append(vs.lower())
+                continue
+            raise SystemExit(f"无法解析 --session {raw}（既不是已知的 VS Code 会话 ID，也不是已知的 SDK 会话 ID）")
+        return list(dict.fromkeys(ids)), True
+    ids = []
+    for row in read_agent_host_sessions_v2(env):
+        puri = row["session_uri"] or ""
+        if puri.startswith(PROVIDER_URI_PREFIX):
+            ids.append(puri[len(PROVIDER_URI_PREFIX):].lower())
+    return sorted(set(ids)), False
+
+
+def collect_migration_environment(env: Env, mapper: PathMapper, sessions: list[dict]) -> dict:
+    """收集写入备份 manifest 的环境与格式基线信息（只读）。"""
+    markers: dict = {}
+    try:
+        if env.agent_host_db.exists():
+            con = ro_connect(env.agent_host_db)
+            try:
+                markers["agent_host_db_user_version"] = con.execute("PRAGMA user_version").fetchone()[0]
+                markers["payload_versions"] = sorted({r[0] for r in con.execute("SELECT DISTINCT payload_version FROM sessions_v2")})
+            finally:
+                con.close()
+    except Exception:
+        pass
+    session_db_versions: dict[str, int] = {}
+    projection_versions: set[int] = set()
+    for sess in sessions:
+        sid = sess["session_id"]
+        sdb = env.agent_session_data_dir / sid / "session.db"
+        if not sdb.exists():
+            continue
+        try:
+            con = ro_connect(sdb)
+            try:
+                session_db_versions[sid] = con.execute("PRAGMA user_version").fetchone()[0]
+                for (pv,) in con.execute("SELECT DISTINCT projection_version FROM catalog_sync_snapshot"):
+                    if pv is not None:
+                        projection_versions.add(pv)
+            finally:
+                con.close()
+        except Exception:
+            pass
+    markers["session_db_user_versions"] = session_db_versions
+    markers["projection_versions"] = sorted(projection_versions)
+    try:
+        if env.copilot_session_store.exists():
+            con = ro_connect(env.copilot_session_store)
+            try:
+                if "schema_version" in set(db_tables(con)):
+                    row = con.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+                    markers["session_store_schema_version"] = row[0] if row else None
+            finally:
+                con.close()
+    except Exception:
+        pass
+    cached_keys: list[str] = []
+    try:
+        if env.global_state_db.exists():
+            con = ro_connect(env.global_state_db)
+            try:
+                cached_keys = [k for (k,) in con.execute("SELECT key FROM ItemTable WHERE key LIKE 'localAgentHost.cachedSessions.%'")]
+            finally:
+                con.close()
+    except Exception:
+        pass
+    markers["cached_sessions_keys"] = sorted(cached_keys)
+    copilot_versions: dict[str, str] = {}
+    for sess in sessions:
+        sdk = sess.get("sdk_session_id")
+        if not sdk:
+            continue
+        meta = read_events_start_meta(env.copilot_session_state / sdk / "events.jsonl")
+        if meta and meta.get("copilotVersion"):
+            copilot_versions[sdk] = str(meta["copilotVersion"])
+    return {
+        "python": platform.python_version(),
+        "platform": sys.platform,
+        "vscode": detect_vscode_version(),
+        "format_profile": {
+            "name": FORMAT_PROFILE["name"],
+            "validated_vscode": FORMAT_PROFILE["validated_vscode"],
+            "agent_host_db_user_version": FORMAT_PROFILE["agent_host_db_user_version"],
+            "session_db_user_version": FORMAT_PROFILE["session_db_user_version"],
+            "session_store_schema_version": FORMAT_PROFILE["session_store_schema_version"],
+            "payload_versions": list(FORMAT_PROFILE["payload_versions"]),
+            "projection_versions": list(FORMAT_PROFILE["projection_versions"]),
+            "cached_sessions_key": CACHED_SESSIONS_KEY,
+        },
+        "format_markers": markers,
+        "copilot_versions": copilot_versions,
+    }
+
+
+class ScanAggregator:
+    def __init__(self):
+        self.handled: dict[str, dict] = {}
+        self.ignored: dict[str, dict] = {}
+        self.unknown: dict[str, dict] = {}
+
+    def add(self, bucket: str, locator: str, occurrences: int, sample: str = ""):
+        target = {"handled": self.handled, "ignored": self.ignored, "unknown": self.unknown}.get(bucket)
+        if target is None:
+            return
+        item = target.setdefault(locator, {"rows": 0, "hits": 0, "sample": ""})
+        item["rows"] += 1
+        item["hits"] += occurrences
+        if sample and not item["sample"]:
+            item["sample"] = sample
+
+
+def token_snippet(text: str, token_lower: str, width: int = 32) -> str:
+    i = text.lower().find(token_lower)
+    if i < 0:
+        return ""
+    a = max(0, i - width)
+    b = min(len(text), i + len(token_lower) + width)
+    return text[a:b].replace("\r", " ").replace("\n", " ")
+
+
+def count_token(text: str, token_lower: str) -> int:
+    if not text:
+        return 0
+    return text.lower().count(token_lower)
+
+
+def decode_db_value(v):
+    if v is None:
+        return None
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v).decode("utf-8", "ignore")
+    if isinstance(v, str):
+        return v
+    return str(v)
+
+
+def scan_agent_host_db_for_token(env: Env, token: str, scan: ScanAggregator):
+    db = env.agent_host_db
+    if not db.exists():
+        return
+    tl = token.lower()
+    con = ro_connect(db)
+    try:
+        for table in db_tables(con):
+            if table.startswith("sqlite_"):
+                continue
+            cols = db_columns(con, table)
+            if not cols:
+                continue
+            try:
+                rows = con.execute(f"SELECT * FROM {quote_ident(table)}").fetchall()
+            except Exception:
+                continue
+            for row in rows:
+                d = dict(zip(cols, row))
+                for col, v in d.items():
+                    s = decode_db_value(v)
+                    hits = count_token(s, tl)
+                    if not hits:
+                        continue
+                    bucket = "unknown"
+                    locator = f"agent-host.db:{table}.{col}"
+                    if table == "sessions_v2" and col == "payload":
+                        bucket = "handled"
+                    elif table == "session_state_values" and col == "value":
+                        bucket = "handled"
+                    elif table == "session_folder_state" and col == "folder_key":
+                        bucket = "handled"
+                    elif table == "metadata" and col == "value":
+                        key = str(d.get("key") or "")
+                        if key.startswith("sessionStateLegacyMirror:"):
+                            bucket = "handled"
+                        else:
+                            bucket = "unknown"
+                            locator = f"agent-host.db:metadata[{key}]"
+                    scan.add(bucket, locator, hits, token_snippet(s, tl) if bucket == "unknown" else "")
+    finally:
+        con.close()
+
+
+def scan_session_db_for_token(db_path: Path, token: str, scan: ScanAggregator):
+    if not db_path.exists():
+        return
+    tl = token.lower()
+    con = ro_connect(db_path)
+    try:
+        for table in db_tables(con):
+            if table.startswith("sqlite_"):
+                continue
+            cols = db_columns(con, table)
+            if not cols:
+                continue
+            try:
+                rows = con.execute(f"SELECT * FROM {quote_ident(table)}").fetchall()
+            except Exception:
+                continue
+            for row in rows:
+                for col, v in zip(cols, row):
+                    s = decode_db_value(v)
+                    hits = count_token(s, tl)
+                    if not hits:
+                        continue
+                    bucket = "unknown"
+                    if table == "session_metadata" and col == "value":
+                        bucket = "handled"
+                    elif table == "file_edits" and col in ("file_path", "original_path"):
+                        bucket = "handled"
+                    elif table == "file_edits" and col in ("before_content", "after_content"):
+                        bucket = "ignored"
+                    elif table == "assistant_response_parts" and col == "parts":
+                        bucket = "handled"
+                    elif table == "chat_drafts" and col == "draft":
+                        bucket = "ignored"
+                    scan.add(bucket, f"session.db:{table}.{col}", hits,
+                             token_snippet(s, tl) if bucket == "unknown" else "")
+    finally:
+        con.close()
+
+
+def scan_session_dir_for_token(session_dir: Path, token: str, scan: ScanAggregator):
+    if not session_dir.is_dir():
+        return
+    tl = token.lower()
+    for f in sorted(session_dir.rglob("*")):
+        if not f.is_file():
+            continue
+        if f.name == "session.db" or f.name.startswith("session.db-"):
+            continue
+        try:
+            text = f.read_bytes().decode("utf-8", "ignore")
+        except Exception:
+            continue
+        hits = count_token(text, tl)
+        if hits:
+            loc = "agentSessionData/<sid>/" + f.relative_to(session_dir).as_posix()
+            scan.add("unknown", loc, hits, token_snippet(text, tl))
+
+
+def scan_session_store_for_token(env: Env, token: str, scan: ScanAggregator, target_sdks: set[str]):
+    db = env.copilot_session_store
+    if not db.exists():
+        return
+    tl = token.lower()
+    con = ro_connect(db)
+    try:
+        handled = {
+            ("sessions", "cwd"),
+            ("turns", "user_message"),
+            ("turns", "assistant_response"),
+            ("session_files", "file_path"),
+        }
+
+        def other_session(sid) -> bool:
+            return bool(target_sdks) and isinstance(sid, str) and sid not in target_sdks
+
+        for table in db_tables(con):
+            if table.startswith("sqlite_") or table.startswith("search_index_"):
+                continue
+            if table == "search_index":
+                try:
+                    rows = con.execute("SELECT session_id, content FROM search_index").fetchall()
+                except Exception:
+                    rows = []
+                for row_sid, content in rows:
+                    s = decode_db_value(content) or ""
+                    hits = count_token(s, tl)
+                    if not hits:
+                        continue
+                    if other_session(row_sid):
+                        scan.add("ignored", "session-store.db:search_index.content[其他会话]", hits)
+                    else:
+                        scan.add("handled", "session-store.db:search_index.content", hits)
+                continue
+            cols = db_columns(con, table)
+            if not cols:
+                continue
+            try:
+                rows = con.execute(f"SELECT * FROM {quote_ident(table)}").fetchall()
+            except Exception:
+                continue
+            for row in rows:
+                d = dict(zip(cols, row))
+                row_sid = d.get("session_id") if "session_id" in d else (d.get("id") if table == "sessions" else None)
+                for col, val in zip(cols, row):
+                    s = decode_db_value(val)
+                    hits = count_token(s, tl)
+                    if not hits:
+                        continue
+                    if other_session(row_sid):
+                        scan.add("ignored", f"session-store.db:{table}.{col}[其他会话]", hits)
+                        continue
+                    if (table, col) in handled:
+                        bucket = "handled"
+                    elif table == "checkpoints" or (table == "sessions" and col == "summary"):
+                        bucket = "ignored"
+                    else:
+                        bucket = "unknown"
+                    scan.add(bucket, f"session-store.db:{table}.{col}", hits,
+                             token_snippet(s, tl) if bucket == "unknown" else "")
+    finally:
+        con.close()
+
+
+def scan_copilot_session_state_for_token(env: Env, sdk: str, token: str, scan: ScanAggregator):
+    root = env.copilot_session_state / sdk
+    if not root.is_dir():
+        return
+    tl = token.lower()
+    for f in sorted(root.rglob("*")):
+        if not f.is_file():
+            continue
+        try:
+            text = f.read_bytes().decode("utf-8", "ignore")
+        except Exception:
+            continue
+        hits = count_token(text, tl)
+        if not hits:
+            continue
+        rel = f.relative_to(root).as_posix()
+        if rel in ("workspace.yaml", "events.jsonl"):
+            bucket = "handled"
+        elif rel.startswith(("checkpoints/", "files/", "research/")):
+            bucket = "ignored"
+        else:
+            bucket = "unknown"
+        scan.add(bucket, f"session-state/<sdk>/{rel}", hits,
+                 token_snippet(text, tl) if bucket == "unknown" else "")
+
+
+STATE_IGNORED_KEY_PREFIXES = (
+    "memento/", "history.", "terminal.", "workbench.", "codelens/", "debug.", "scm:",
+    "vscode.", "GitHub.", "chat.", "agentSessions.", "~",
+)
+
+
+def classify_state_key(key: str, context: str) -> str:
+    if context == "global" and key == CACHED_SESSIONS_KEY:
+        return "handled"
+    if context == "target":
+        if key == MODEL_CACHE_KEY:
+            return "handled"
+        if key == CHAT_INDEX_KEY:
+            return "ignored"
+    if context == "empty" and key == MODEL_CACHE_KEY:
+        return "handled"
+    if key.startswith(STATE_IGNORED_KEY_PREFIXES):
+        return "ignored"
+    return "unknown"
+
+
+def scan_state_vscdb_for_token(db_path: Path, token: str, scan: ScanAggregator, context: str, label: str):
+    if not db_path.exists():
+        return
+    tl = token.lower()
+    con = ro_connect(db_path)
+    try:
+        try:
+            rows = con.execute("SELECT key, value FROM ItemTable").fetchall()
+        except Exception:
+            return
+        if context == "old_archive":
+            total = sum(count_token(decode_db_value(v) or "", tl) for _, v in rows)
+            if total:
+                scan.add("ignored", label + "/*（旧工作区存档，只读）", total)
+            return
+        for key, v in rows:
+            s = decode_db_value(v) or ""
+            hits = count_token(s, tl)
+            if not hits:
+                continue
+            bucket = classify_state_key(key, context)
+            scan.add(bucket, f"{label}:{key}", hits,
+                     token_snippet(s, tl) if bucket == "unknown" else "")
+    finally:
+        con.close()
+
+
+def scan_for_old_token(env: Env, old_folder: str, new_folder: str | None, token: str,
+                       scope_ids: list[str]) -> ScanAggregator:
+    scan = ScanAggregator()
+    sdk_by_sid: dict[str, str] = {}
+    for sid in scope_ids:
+        sdk = resolve_sdk_session_id(env, sid)
+        if sdk:
+            sdk_by_sid[sid] = sdk
+    scan_agent_host_db_for_token(env, token, scan)
+    scan_session_store_for_token(env, token, scan, set(sdk_by_sid.values()))
+    for sid in scope_ids:
+        sdir = env.agent_session_data_dir / sid
+        scan_session_db_for_token(sdir / "session.db", token, scan)
+        scan_session_dir_for_token(sdir, token, scan)
+        sdk = sdk_by_sid.get(sid)
+        if sdk:
+            scan_copilot_session_state_for_token(env, sdk, token, scan)
+    scan_state_vscdb_for_token(env.global_state_db, token, scan, "global", "globalState")
+    if env.workspace_storage.is_dir():
+        old_uri = folder_to_uri(old_folder).lower()
+        old_uri2 = folder_to_uri(old_folder, lower_path=True).lower()
+        new_uri = folder_to_uri(new_folder).lower() if new_folder else None
+        new_uri2 = folder_to_uri(new_folder, lower_path=True).lower() if new_folder else None
+        for child in sorted(env.workspace_storage.iterdir()):
+            if not child.is_dir():
+                continue
+            db = child / "state.vscdb"
+            if not db.exists():
+                continue
+            wj = child / "workspace.json"
+            label = f"workspaceStorage/{child.name}"
+            if not wj.exists():
+                context = "empty"
+            else:
+                try:
+                    data = json.loads(wj.read_text(encoding="utf-8"))
+                    folder_uri = (data.get("folder") or data.get("workspace") or "").lower()
+                except Exception:
+                    folder_uri = ""
+                if folder_uri and folder_uri in (old_uri, old_uri2):
+                    context = "old_archive"
+                elif new_uri and folder_uri and folder_uri in (new_uri, new_uri2):
+                    context = "target"
+                else:
+                    context = "other"
+            scan_state_vscdb_for_token(db, token, scan, context, label)
+    return scan
+
+
+def print_scan_summary(scan: ScanAggregator, report: DoctorReport):
+    total_handled = sum(v["hits"] for v in scan.handled.values())
+    total_ignored = sum(v["hits"] for v in scan.ignored.values())
+    total_unknown = sum(v["hits"] for v in scan.unknown.values())
+    if not scan.handled and not scan.ignored and not scan.unknown:
+        report.ok("残留扫描", "未在会话相关存储中发现旧目录名")
+        return
+    if scan.handled:
+        print(f"  [已覆盖] {len(scan.handled)} 处位置，共 {total_handled} 次出现（迁移时会被替换）：")
+        for loc, v in sorted(scan.handled.items()):
+            print(f"      - {loc}：{v['rows']} 行 / {v['hits']} 次")
+    if scan.ignored:
+        print(f"  [已忽略] {len(scan.ignored)} 处位置，共 {total_ignored} 次出现（UI 状态 / 内容快照 / 旧存档，按设计不修改）：")
+        for loc, v in sorted(scan.ignored.items()):
+            print(f"      - {loc}：{v['rows']} 行 / {v['hits']} 次")
+    if scan.unknown:
+        print(f"  [未识别] {len(scan.unknown)} 处位置，共 {total_unknown} 次出现（迁移脚本未覆盖，需复核）：")
+        for loc, v in sorted(scan.unknown.items()):
+            print(f"      - {loc}：{v['rows']} 行 / {v['hits']} 次；示例：{v['sample']!r}")
+        report.warn("残留扫描发现未识别位置", f"{len(scan.unknown)} 处（见上）")
+    else:
+        report.ok("残留扫描", f"已覆盖 {len(scan.handled)} 处 / 已忽略 {len(scan.ignored)} 处 / 未识别 0 处")
+
+
+def run_doctor(args, script_dir: Path) -> int:
+    env = Env(
+        code_user_dir=Path(args.code_user_dir) if args.code_user_dir else None,
+        agent_session_data_dir=Path(args.agent_session_data_dir) if args.agent_session_data_dir else None,
+        copilot_home=Path(args.copilot_home) if args.copilot_home else None,
+        backup_root=Path(args.backup_root) if args.backup_root else None,
+        script_dir=script_dir,
+    )
+    print("=" * 78)
+    print("VS Code 会话迁移 · 格式与兼容性预检（--doctor，只读）")
+    print("=" * 78)
+    report = DoctorReport(verbose=args.verbose)
+    old_folder = parse_folder_arg(args.old_folder) if args.old_folder else None
+    new_folder = parse_folder_arg(args.new_folder) if args.new_folder else None
+
+    print()
+    print("[1/5] 环境与数据目录")
+    vsc = detect_vscode_version()
+    if vsc and vsc.get("version"):
+        detail = f"{vsc['version']}（检测自 {vsc.get('source')}）"
+        if str(vsc["version"]).startswith(FORMAT_PROFILE["validated_vscode"]):
+            report.ok("VS Code 版本", detail)
+        else:
+            report.warn("VS Code 版本与验证基线不同",
+                        detail + f"；本工具在 {FORMAT_PROFILE['validated_vscode']}* 上验证过，请复核")
+    else:
+        report.note("未能自动检测 VS Code 版本", "不影响其余检查；可手动记录实际版本")
+    report.ok("运行环境", f"Python {platform.python_version()} / {sys.platform} / 工具 v{SCRIPT_VERSION}")
+    for label, p, required in [
+        ("agent-host.db", env.agent_host_db, True),
+        ("globalStorage/state.vscdb", env.global_state_db, True),
+        ("agentSessionData", env.agent_session_data_dir, False),
+        ("workspaceStorage", env.workspace_storage, False),
+        ("session-store.db", env.copilot_session_store, False),
+        ("session-state", env.copilot_session_state, False),
+    ]:
+        if p.exists():
+            report.ok(f"路径存在：{label}", str(p))
+        elif required:
+            report.fail(f"缺少 {label}", str(p))
+        else:
+            report.note(f"未找到 {label}", str(p))
+    try:
+        scope_ids, explicit_scope = resolve_doctor_scope(env, args.session)
+    except SystemExit as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
+        return 1
+    print(f"  会话自检范围：{len(scope_ids)} 个会话" +
+          ("（--session 指定）" if explicit_scope else "（agent-host.db 中全部会话）"))
+
+    print()
+    print(f"[2/5] 格式指纹（基线：{FORMAT_PROFILE['name']}）")
+    if env.agent_host_db.exists():
+        try:
+            con = ro_connect(env.agent_host_db)
+            try:
+                uv = con.execute("PRAGMA user_version").fetchone()[0]
+                if uv == FORMAT_PROFILE["agent_host_db_user_version"]:
+                    report.ok("agent-host.db user_version", str(uv))
+                else:
+                    report.warn("agent-host.db user_version 与基线不同",
+                                f"实际 {uv} / 预期 {FORMAT_PROFILE['agent_host_db_user_version']}")
+                problems, extra = schema_problems(con, AGENT_HOST_REQUIRED_SCHEMA, AGENT_HOST_KNOWN_TABLES)
+                if problems:
+                    report.fail("agent-host.db 结构不符", "; ".join(problems))
+                else:
+                    report.ok("agent-host.db 必需表/列", f"{len(AGENT_HOST_REQUIRED_SCHEMA)} 张表")
+                if extra:
+                    report.note("agent-host.db 出现未登记的表", ", ".join(extra))
+                pvers = sorted({r[0] for r in con.execute("SELECT DISTINCT payload_version FROM sessions_v2")})
+                bad = [v for v in pvers if v not in FORMAT_PROFILE["payload_versions"]]
+                if bad:
+                    report.fail("sessions_v2.payload_version 超出已验证范围",
+                                f"发现 {pvers} / 支持 {list(FORMAT_PROFILE['payload_versions'])}")
+                else:
+                    report.ok("sessions_v2.payload_version", str(pvers))
+            finally:
+                con.close()
+        except Exception as exc:
+            report.fail("读取 agent-host.db 失败", describe_error(exc))
+    if env.copilot_session_store.exists():
+        try:
+            con = ro_connect(env.copilot_session_store)
+            try:
+                row = None
+                if "schema_version" in set(db_tables(con)):
+                    row = con.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+                if row is None:
+                    report.fail("session-store.db 缺少 schema_version 记录")
+                elif row[0] == FORMAT_PROFILE["session_store_schema_version"]:
+                    report.ok("session-store.db schema_version", str(row[0]))
+                else:
+                    report.warn("session-store.db schema_version 与基线不同",
+                                f"实际 {row[0]} / 预期 {FORMAT_PROFILE['session_store_schema_version']}")
+                problems, extra = schema_problems(con, SESSION_STORE_REQUIRED_SCHEMA, SESSION_STORE_KNOWN_TABLES)
+                if problems:
+                    report.fail("session-store.db 结构不符", "; ".join(problems))
+                else:
+                    report.ok("session-store.db 必需表/列", f"{len(SESSION_STORE_REQUIRED_SCHEMA)} 张表")
+                if extra:
+                    report.note("session-store.db 出现未登记的表", ", ".join(extra))
+            finally:
+                con.close()
+        except Exception as exc:
+            report.fail("读取 session-store.db 失败", describe_error(exc))
+    if env.global_state_db.exists():
+        try:
+            con = ro_connect(env.global_state_db)
+            try:
+                keys = [r[0] for r in con.execute("SELECT key FROM ItemTable")]
+            finally:
+                con.close()
+            cached_keys = sorted(k for k in keys if k.startswith("localAgentHost.cachedSessions"))
+            if CACHED_SESSIONS_KEY in keys:
+                report.ok("全局 state.vscdb 会话缓存 key", CACHED_SESSIONS_KEY)
+            elif cached_keys:
+                report.fail("会话缓存 key 版本已变化",
+                            f"找到 {cached_keys}，脚本仅适配 {CACHED_SESSIONS_KEY}")
+            else:
+                report.warn(f"未找到 {CACHED_SESSIONS_KEY}", "可能是尚未生成会话缓存")
+            newer = [k for k in cached_keys if k != CACHED_SESSIONS_KEY]
+            if CACHED_SESSIONS_KEY in keys and newer:
+                report.warn("发现其他版本的会话缓存 key", ", ".join(newer) + "（需确认是否也要迁移）")
+        except Exception as exc:
+            report.fail("读取全局 state.vscdb 失败", describe_error(exc))
+    if new_folder:
+        ts = find_workspace_storage_by_folder(env, new_folder)
+        if ts and (ts / "state.vscdb").exists():
+            try:
+                con = ro_connect(ts / "state.vscdb")
+                try:
+                    keys = {r[0] for r in con.execute("SELECT key FROM ItemTable")}
+                finally:
+                    con.close()
+                missing = [k for k in (CHAT_INDEX_KEY, MODEL_CACHE_KEY) if k not in keys]
+                if missing:
+                    report.warn("目标工作区 state.vscdb 缺少已知 key", ", ".join(missing))
+                else:
+                    report.ok("目标工作区 state.vscdb 已知 key 完整", f"{CHAT_INDEX_KEY} / {MODEL_CACHE_KEY}")
+            except Exception as exc:
+                report.fail("读取目标工作区 state.vscdb 失败", describe_error(exc))
+        else:
+            report.note("尚未找到目标工作区的 workspaceStorage", "打开过新工作区后才会生成，不影响预检")
+
+    print()
+    print("[3/5] 会话数据库结构（session.db）")
+    uv_dist: dict[int, int] = {}
+    proj_versions: set[int] = set()
+    schema_issue_sessions: list[str] = []
+    extra_tables: set[str] = set()
+    for sid in scope_ids:
+        sdb = env.agent_session_data_dir / sid / "session.db"
+        if not sdb.exists():
+            schema_issue_sessions.append(f"{sid[:8]}: 缺少 session.db")
+            continue
+        try:
+            con = ro_connect(sdb)
+            try:
+                try:
+                    uv = con.execute("PRAGMA user_version").fetchone()[0]
+                    uv_dist[uv] = uv_dist.get(uv, 0) + 1
+                except Exception:
+                    pass
+                problems, extra = schema_problems(con, SESSION_DB_REQUIRED_SCHEMA, SESSION_DB_KNOWN_TABLES)
+                if problems:
+                    schema_issue_sessions.append(f"{sid[:8]}: {'; '.join(problems)}")
+                extra_tables.update(extra)
+                try:
+                    for (pv,) in con.execute("SELECT DISTINCT projection_version FROM catalog_sync_snapshot"):
+                        if pv is not None:
+                            proj_versions.add(pv)
+                except Exception:
+                    pass
+            finally:
+                con.close()
+        except Exception as exc:
+            schema_issue_sessions.append(f"{sid[:8]}: {describe_error(exc)}")
+    if uv_dist:
+        if set(uv_dist) == {FORMAT_PROFILE["session_db_user_version"]}:
+            report.ok("session.db user_version", f"{FORMAT_PROFILE['session_db_user_version']}（{len(scope_ids)} 个会话）")
+        else:
+            report.warn("session.db user_version 与基线不同",
+                        f"分布 {dict(sorted(uv_dist.items()))} / 预期 {FORMAT_PROFILE['session_db_user_version']}")
+    if schema_issue_sessions:
+        report.fail("部分会话的 session.db 结构不符",
+                    f"{len(schema_issue_sessions)} 个（示例：{schema_issue_sessions[0]}）")
+    else:
+        report.ok("session.db 必需表/列", f"{len(scope_ids)} 个会话")
+    if extra_tables:
+        report.note("session.db 出现未登记的表", ", ".join(sorted(extra_tables)))
+    bad_proj = sorted(v for v in proj_versions if v not in FORMAT_PROFILE["projection_versions"])
+    if bad_proj:
+        report.fail("catalog_sync_snapshot.projection_version 超出已验证范围",
+                    f"发现 {sorted(proj_versions)} / 支持 {list(FORMAT_PROFILE['projection_versions'])}")
+    elif proj_versions:
+        report.ok("catalog_sync_snapshot.projection_version", str(sorted(proj_versions)))
+    else:
+        report.note("所选会话没有 catalog_sync_snapshot 记录", "可能是旧格式或未纳入会话目录")
+
+    print()
+    print("[4/5] 哈希与投影自检（只读重算）")
+    agenthost_meta_hashes: dict[str, list] = {}
+    if env.agent_host_db.exists():
+        try:
+            con = ro_connect(env.agent_host_db)
+            try:
+                chat_map = read_chat_storage_map(con)
+                rows = con.execute("SELECT session_uri, payload, payload_hash, payload_version FROM sessions_v2").fetchall()
+                rows = [r for r in rows
+                        if r[0].startswith(PROVIDER_URI_PREFIX)
+                        and r[0][len(PROVIDER_URI_PREFIX):].lower() in scope_ids]
+                if not rows:
+                    if scope_ids:
+                        report.warn("sessions_v2 中没有找到所选会话", "无法进行 payload 自检")
+                    else:
+                        report.note("sessions_v2 中没有会话", "跳过 payload 自检")
+                else:
+                    canon_bad: list[str] = []
+                    hash_bad: list[str] = []
+                    meta_bad: list[str] = []
+                    rt_bad: list[str] = []
+                    no_meta: list[str] = []
+                    unresolved: list[str] = []
+                    rt_checked = 0
+                    for session_uri, payload, phash, pver in rows:
+                        sid = session_uri[len(PROVIDER_URI_PREFIX):]
+                        obj = None
+                        try:
+                            obj = json.loads(payload)
+                            if json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) != payload:
+                                canon_bad.append(sid)
+                        except Exception:
+                            canon_bad.append(sid)
+                        if sha256_str(payload) != phash:
+                            hash_bad.append(sid)
+                        mh_row = con.execute("SELECT value FROM metadata WHERE key=?",
+                                             (f"sessionStorageCatalogHash:{session_uri}",)).fetchone()
+                        arr = None
+                        if not mh_row:
+                            no_meta.append(sid)
+                        else:
+                            try:
+                                arr = json.loads(mh_row[0])
+                                if not (isinstance(arr, list) and len(arr) == 2
+                                        and all(isinstance(x, str) for x in arr) and arr[1] == phash):
+                                    meta_bad.append(sid)
+                                    arr = None
+                                else:
+                                    agenthost_meta_hashes[session_uri] = arr
+                            except Exception:
+                                meta_bad.append(sid)
+                        if arr is not None and obj is not None:
+                            storage_uris = collect_chat_storage_uris(obj)
+                            missing = [u for u in storage_uris if u not in chat_map]
+                            if missing:
+                                unresolved.append(sid)
+                            else:
+                                rt_checked += 1
+                                if runtime_payload_hash(payload, chat_map) != arr[0]:
+                                    rt_bad.append(sid)
+                    total = len(rows)
+                    if canon_bad:
+                        report.fail("sessions_v2 payload 不是规范 JSON",
+                                    f"{len(canon_bad)}/{total}: {', '.join(x[:8] for x in canon_bad[:3])}")
+                    else:
+                        report.ok("sessions_v2 payload 规范 JSON", f"{total}/{total}")
+                    if hash_bad:
+                        report.fail("sessions_v2 payload_hash 与 payload 不一致",
+                                    f"{len(hash_bad)}/{total}: {', '.join(x[:8] for x in hash_bad[:3])}")
+                    else:
+                        report.ok("sessions_v2 payload_hash == sha256(payload)", f"{total}/{total}")
+                    if meta_bad:
+                        report.fail("metadata.sessionStorageCatalogHash 与 payload_hash 不一致",
+                                    f"{len(meta_bad)} 个：{', '.join(x[:8] for x in meta_bad[:3])}")
+                    elif no_meta:
+                        report.warn("部分会话缺少 sessionStorageCatalogHash 元数据",
+                                    f"{len(no_meta)} 个：{', '.join(x[:8] for x in no_meta[:3])}")
+                    else:
+                        report.ok("metadata.sessionStorageCatalogHash 存在且 storageHash 匹配", f"{total}/{total}")
+                    if rt_bad:
+                        report.fail("runtimeHash 重算不一致",
+                                    f"{len(rt_bad)} 个：{', '.join(x[:8] for x in rt_bad[:3])}")
+                    elif rt_checked:
+                        report.ok("metadata.sessionStorageCatalogHash runtimeHash 重算一致", f"{rt_checked} 个会话")
+                    if unresolved:
+                        report.note("部分会话缺少 chatStorageIdentity 映射，跳过 runtimeHash 校验",
+                                    f"{len(unresolved)} 个：{', '.join(x[:8] for x in unresolved[:3])}")
+            finally:
+                con.close()
+        except Exception as exc:
+            report.fail("读取 agent-host.db 进行哈希自检失败", describe_error(exc))
+
+    if agenthost_meta_hashes:
+        db_bad: list[str] = []
+        db_no_meta: list[str] = []
+        db_checked = 0
+        for uri, arr in agenthost_meta_hashes.items():
+            sid = uri[len(PROVIDER_URI_PREFIX):]
+            sdb = env.agent_session_data_dir / sid / "session.db"
+            if not sdb.exists():
+                continue
+            try:
+                con = ro_connect(sdb)
+                try:
+                    mh = con.execute("SELECT value FROM session_metadata "
+                                     "WHERE key='sessionStorageCatalogHash' AND turn_id IS NULL").fetchone()
+                    snap = con.execute("SELECT projection_version, acknowledged_hash, pending_hash "
+                                       "FROM catalog_sync_snapshot WHERE singleton_id=1").fetchone()
+                    if not mh:
+                        db_no_meta.append(sid)
+                        continue
+                    try:
+                        db_arr = json.loads(mh[0])
+                    except Exception:
+                        db_bad.append(sid + "（session_metadata 非法 JSON）")
+                        continue
+                    if not (isinstance(db_arr, list) and len(db_arr) == 2):
+                        db_bad.append(sid + "（session_metadata 格式）")
+                        continue
+                    if db_arr != arr:
+                        db_bad.append(sid + "（与 agent-host.db 不一致）")
+                    if snap:
+                        pv, ack, pending = snap
+                        if pending is None and ack != arr[1]:
+                            db_bad.append(sid + "（snapshot.acknowledged_hash 不一致）")
+                        if pv not in FORMAT_PROFILE["projection_versions"]:
+                            db_bad.append(sid + f"（projection_version={pv}）")
+                    else:
+                        db_bad.append(sid + "（缺 catalog_sync_snapshot）")
+                    db_checked += 1
+                finally:
+                    con.close()
+            except Exception as exc:
+                db_bad.append(sid + f"（{describe_error(exc)}）")
+        if db_bad:
+            report.fail("session.db 目录回执/哈希与 agent-host.db 不一致",
+                        f"{len(db_bad)} 项：{'；'.join(x[:24] for x in db_bad[:2])}")
+        else:
+            report.ok("session.db 目录回执与 agent-host.db 一致", f"{db_checked} 个会话")
+        if db_no_meta:
+            report.note("部分会话的 session.db 没有 sessionStorageCatalogHash 记录", f"{len(db_no_meta)} 个")
+
+    if env.global_state_db.exists():
+        try:
+            con = ro_connect(env.global_state_db)
+            try:
+                raw = vscdb_read_value(con, CACHED_SESSIONS_KEY)
+            finally:
+                con.close()
+            if not raw:
+                report.note("cachedSessions 为空或不存在", "跳过缓存哈希自检")
+            else:
+                arr_cache = json.loads(raw)
+                scope_checked = 0
+                scope_bad: list[str] = []
+                key_checked = 0
+                key_bad: list[str] = []
+                for e in arr_cache:
+                    if not isinstance(e, dict):
+                        continue
+                    ws = e.get("workingDirectoryScopeIds")
+                    if isinstance(ws, dict):
+                        for k, v in ws.items():
+                            try:
+                                uris = json.loads(k)
+                                if not isinstance(uris, list):
+                                    raise ValueError("not list")
+                            except Exception:
+                                scope_bad.append(str(e.get("session")))
+                                continue
+                            scope_checked += 1
+                            if scope_id_for_uris(uris) != v:
+                                scope_bad.append(str(e.get("session")))
+                    wk = e.get("workingDirectoryKeys")
+                    if isinstance(wk, dict):
+                        for k, v in wk.items():
+                            key_checked += 1
+                            if comparison_key_of_uri(k) != v:
+                                key_bad.append(str(e.get("session")))
+                if scope_bad:
+                    report.fail("cachedSessions.workingDirectoryScopeIds 重算不一致", f"{len(scope_bad)} 项")
+                else:
+                    report.ok("cachedSessions.workingDirectoryScopeIds 重算一致", f"{scope_checked} 项")
+                if key_bad:
+                    report.fail("cachedSessions.workingDirectoryKeys 比较键不一致", f"{len(key_bad)} 项")
+                else:
+                    report.ok("cachedSessions.workingDirectoryKeys 一致", f"{key_checked} 项")
+        except Exception as exc:
+            report.fail("cachedSessions 哈希自检失败", describe_error(exc))
+
+    checked_events = 0
+    bad_events: list[str] = []
+    no_events = 0
+    no_sdk = 0
+    copilot_versions: set[str] = set()
+    for sid in scope_ids:
+        sdk = resolve_sdk_session_id(env, sid)
+        if not sdk:
+            no_sdk += 1
+            continue
+        ev = env.copilot_session_state / sdk / "events.jsonl"
+        if not ev.exists():
+            no_events += 1
+            continue
+        meta = read_events_start_meta(ev)
+        if meta is None:
+            bad_events.append(sdk)
+        else:
+            checked_events += 1
+            if meta.get("copilotVersion"):
+                copilot_versions.add(str(meta["copilotVersion"]))
+    if bad_events:
+        report.fail("events.jsonl 首条事件不是合法的 session.start",
+                    f"{len(bad_events)} 个（{', '.join(x[:8] for x in bad_events[:3])}）")
+    elif checked_events:
+        detail = f"{checked_events} 个会话"
+        if copilot_versions:
+            detail += f"；Copilot 版本 {sorted(copilot_versions)}"
+        report.ok("events.jsonl 首条事件为 session.start", detail)
+    if no_events:
+        report.note("部分会话没有 events.jsonl", f"{no_events} 个")
+    if no_sdk:
+        report.note("部分会话未找到对应 SDK 会话（无 sdkSessionId）", f"{no_sdk} 个")
+
+    print()
+    if old_folder:
+        token = os.path.basename(win_norm(old_folder))
+        print(f"[5/5] 残留扫描（旧目录名：{token}）")
+        try:
+            scan = scan_for_old_token(env, old_folder, new_folder, token, scope_ids)
+            print_scan_summary(scan, report)
+        except Exception as exc:
+            report.fail("残留扫描失败", describe_error(exc))
+    else:
+        print("[5/5] 残留扫描")
+        print("  [跳过] 未提供 --from（旧工作区路径），不执行旧路径残留扫描。")
+
+    print()
+    print(f"预检完成：通过 {report.passed} 项，需复核 {len(report.warnings)} 项，"
+          f"失败 {len(report.failures)} 项，提示 {len(report.notes)} 项。")
+    if report.warnings:
+        print("需复核项：")
+        for w in report.warnings:
+            print("  - " + w)
+    if report.failures:
+        print("失败项：")
+        for f in report.failures:
+            print("  - " + f)
+    if report.warnings or report.failures:
+        print("存在需复核/失败项：请先不要直接迁移，按 README 的“VS Code 升级后跟进”确认新版格式后再更新工具。")
+        return 1
+    print("格式与验证基线一致（或仅有提示项），可以继续使用本工具。")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # 会话收集（命令行参数 -> 会话列表）
 # ---------------------------------------------------------------------------
 
 def resolve_session_list(env: Env, mapper: PathMapper, session_args: list[str], all_sessions: bool) -> list[dict]:
-    discovered = discover_sessions(env, mapper)
+    discovered = discover_sessions(env, mapper.old_folder)
     chosen: list[dict] = []
 
     def add_entry(sid: str, sdk: str | None, title: str | None, source: str):
@@ -1778,10 +2964,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="要迁移的会话 ID（VS Code 会话 UUID 或 Copilot SDK 会话 UUID，可重复指定）")
     p.add_argument("--all-sessions", action="store_true", help="自动发现并迁移旧工作区下的全部会话")
     p.add_argument("--list-sessions", action="store_true", help="只列出旧工作区相关会话（只读）")
+    p.add_argument("--doctor", action="store_true",
+                   help="只读格式兼容性预检：版本/结构指纹 + 哈希自检 + 残留扫描（可选 --from [--to] [--session]）")
     p.add_argument("--apply", action="store_true", help="执行修改（默认仅预演，不写文件）")
     p.add_argument("--verify", action="store_true", help="只读校验迁移结果")
-    p.add_argument("--restore", metavar="BACKUP_DIR", help="从备份目录回滚")
-    p.add_argument("--force", action="store_true", help="跳过 VS Code 运行检查 / 强制执行（危险）")
+    p.add_argument("--restore", metavar="BACKUP_DIR", help="从备份目录回滚（恢复前会核对当前文件是否已被再次修改）")
+    p.add_argument("--force", action="store_true",
+                   help="跳过 VS Code 运行检查；--restore 时也跳过“文件已被再次修改”的防呆（危险）")
     p.add_argument("--verbose", action="store_true", help="打印更多细节")
     # 路径覆盖（用于测试/非默认安装）
     p.add_argument("--code-user-dir", default=None, help="默认 %%APPDATA%%\\Code\\User")
@@ -1816,8 +3005,10 @@ def main(argv: list[str] | None = None) -> int:
     script_dir = Path(__file__).resolve().parent
 
     if args.restore:
-        restore_backup(Path(args.restore), args.force)
-        return 0
+        return restore_backup(Path(args.restore), args.force)
+
+    if args.doctor:
+        return run_doctor(args, script_dir)
 
     if not args.old_folder or not args.new_folder:
         parser.error("必须指定 --from 与 --to（旧工作区与新工作区文件夹）")
@@ -1838,7 +3029,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.list_sessions:
-        discovered = discover_sessions(env, mapper)
+        discovered = discover_sessions(env, mapper.old_folder)
         print(f"旧工作区: {mapper.old_folder}")
         if not discovered:
             print("未发现相关会话。")
@@ -1852,7 +3043,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.session and not args.all_sessions:
         print("未指定 --session（或 --all-sessions）。以下是发现到的旧工作区相关会话：")
-        discovered = discover_sessions(env, mapper)
+        discovered = discover_sessions(env, mapper.old_folder)
         if not discovered:
             print("  （没有发现任何与旧工作区相关的会话）")
         for sid, info in sorted(discovered.items()):
