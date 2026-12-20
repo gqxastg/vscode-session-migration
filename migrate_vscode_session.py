@@ -1,71 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-VS Code Agent Host 会话迁移工具（Windows）
+"""VS Code Agent Host（Copilot CLI）会话跨工作区迁移工具（Windows）。
 
-用途
-----
-把 VS Code 中「Local Agent Host / Copilot CLI」类型的某个对话会话，
-从旧工作区目录迁移到新工作区目录（例如工作区文件夹被重命名/移动之后）。
+把某个对话会话从旧工作区目录迁移到新工作区目录（工作区文件夹被重命名/移动之后）。
+默认只读预演（不修改任何文件）；加 --apply 才真正执行修改（先备份、后校验），
+--verify 只读校验，--restore 按备份回滚。
 
-涉及的全部数据位置（均在当前用户目录下，不涉及网络）：
-  1. %APPDATA%\\Code\\User\\globalStorage\\agent-host.db
-       Agent Host 会话目录（sessions_v2 / session_state_values / session_folder_state / metadata）
-  2. %APPDATA%\\Code\\User\\globalStorage\\state.vscdb
-       localAgentHost.cachedSessions.v5（会话摘要缓存）
-  3. %APPDATA%\\Code\\agentSessionData\\<会话ID>\\session.db
-       会话内容（turns / assistant_response_parts / file_edits / session_metadata / catalog_sync_snapshot）
-  4. %APPDATA%\\Code\\agentSessionData\\default-<base64>\\session.db
-       会话 -> Copilot SDK 会话ID（sdkSessionId）的映射（不含路径，不需要修改）
-  5. %APPDATA%\\Code\\User\\workspaceStorage\\<目标工作区哈希>\\state.vscdb
-       chat.ChatSessionStore.index / agentSessions.model.cache（把会话登记到目标工作区）
-  6. %APPDATA%\\Code\\User\\workspaceStorage\\<无 workspace.json 的目录>\\state.vscdb
-       空窗口的 agentSessions.model.cache 缓存
-  7. %USERPROFILE%\\.copilot\\session-state\\<sdkSessionId>\\workspace.yaml 与 events.jsonl
-       Copilot SDK/CLI 的会话状态与完整事件流（包含用户输入）
-  8. %USERPROFILE%\\.copilot\\session-store.db
-       Copilot CLI 会话库（sessions / turns / session_files / search_index）
+  python migrate_vscode_session.py --list-sessions --from OLD --to NEW
+  python migrate_vscode_session.py --from OLD --to NEW --session <ID>
+  python migrate_vscode_session.py --from OLD --to NEW --session <ID> --apply
 
-安全设计
---------
-* 默认是「预演」(plan)，只读取和打印将要做的修改，不写任何文件。
-* --apply 时：
-    - 先检查 VS Code / copilot-runtime 是否仍在运行，运行中则拒绝执行（可用 --force 跳过检查，不推荐）。
-    - 逐文件完整备份（含 -wal/-shm 等附属文件）到 backups/<时间戳>_<会话>/，并写 manifest.json。
-    - 所有修改都在事务内完成，并在结束时做一致性校验（失败会明确报错，可用 --restore 回滚）。
-* --verify 只读校验迁移后的状态。
-* --restore <备份目录> 按 manifest 还原所有被修改的文件。
-* 只在「会话自身的数据」中把旧路径替换为新路径，不修改旧工作区的 workspaceStorage 存档。
-
-用法示例
---------
-  # 查看旧工作区里有哪些会话（只读）
-  python migrate_vscode_session.py --list-sessions ^
-      --from "C:\\Users\\Administrator\\.vscode\\extensions\\local.disk-sync-status-1.0.0" ^
-      --to   "C:\\Users\\Administrator\\.vscode\\extensions\\gqxastg.disk-sync-status-1.0.0"
-
-  # 预演（不修改任何文件）
-  python migrate_vscode_session.py ^
-      --from "C:\\Users\\Administrator\\.vscode\\extensions\\local.disk-sync-status-1.0.0" ^
-      --to   "C:\\Users\\Administrator\\.vscode\\extensions\\gqxastg.disk-sync-status-1.0.0" ^
-      --session 3dd84383-ea47-45ed-b5dd-257b48f6881e
-
-  # 关闭 VS Code 后，在外部 PowerShell / cmd 中执行迁移
-  python migrate_vscode_session.py ... --apply
-
-  # 校验
-  python migrate_vscode_session.py ... --verify
-
-  # 回滚（如需要）
-  python migrate_vscode_session.py --restore "C:\\...\\vscode-session-migration\\backups\\<时间戳>_<会话>"
-
-说明
-----
-* --session 既可以传 VS Code 会话 ID（如 3dd84383-...），也可以传 Copilot SDK 会话 ID（如 0a3cb716-...），
-  脚本会自动互相解析；加 --all-sessions 则自动发现旧工作区下的全部会话。
-* 修改后的历史文本（events.jsonl、turns、助手回复 parts 等）中的旧目录名会替换为新目录名，
-  这样恢复对话后文件链接/工具记录指向真实存在的新路径。
-* 不修改 file_edits 中的 before_content / after_content（被编辑文件的原始快照内容保持原样）。
+涉及的数据位置、迁移原理、安全机制与注意事项详见 README.md。
 """
 
 from __future__ import annotations
